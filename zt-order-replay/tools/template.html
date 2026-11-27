@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>涨停顺序回放</title>
+<style>
+  :root{ --bg:#070b14; --fg:#dbe6f3; }
+  @media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){ --bg:#070b14; --fg:#dbe6f3; } }
+  :root[data-theme="dark"]{ --bg:#070b14; --fg:#dbe6f3; }
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{display:block;width:min(100vw, calc(100vh * 16 / 9));height:auto;aspect-ratio:16/9}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* =====================================================================
+   涨停 / 涨幅>10% 个股 · 按封板顺序动画
+   逻辑坐标 960×540，DPR=2 → 1920×1080；renderAt(t) 是 t 的纯函数，可逐帧导出
+   数据：DATA（由浏览器抓取脚本生成：东财涨停池 + 新浪涨幅榜 + 腾讯分时 + 东财行业）
+   ===================================================================== */
+const DATA = /*__DATA__*/null;
+const W=960, H=540, FPS=30;
+const Q=new URLSearchParams(location.search), CAPTURE=Q.has('capture');
+const DPR=Number(Q.get('dpr'))||Math.min(2,window.devicePixelRatio||1);
+const cv=document.getElementById('c'); cv.width=W*DPR; cv.height=H*DPR; const ctx=cv.getContext('2d');
+const FONT='"PingFang SC","Noto Sans CJK SC","Microsoft YaHei","DejaVu Sans",sans-serif';
+const MONO='"JetBrains Mono","DejaVu Sans Mono",Menlo,Consolas,"Noto Sans CJK SC",monospace';
+const C={bg:'#070b14',panel:'#0c1322',line:'#1c2840',grid:'rgba(120,150,200,0.10)',fg:'#dbe6f3',dim:'#6f819b',dim2:'#3b4a63',up:'#ff4d5e',down:'#22c08a',gold:'#f5c451',white:'#ffffff',accent:'#4fb6ff'};
+const SECT_COL=['#ff8a3d','#4fb6ff','#b98cff','#3fd6b0','#ffd23f','#ff6fa8','#8fd14f','#5c7cff'];
+const IDX_META=[['sh000001','上证指数','#f5c451'],['sz399001','深证成指','#4fb6ff'],['sz399006','创业板指','#ff6fa8'],['sh000688','科创50','#3fd6b0']];
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), ease=p=>1-Math.pow(1-p,3), easeIO=p=>p<.5?4*p*p*p:1-Math.pow(-2*p+2,3)/2;
+const hexA=(h,a)=>{const n=parseInt(h.slice(1),16);return `rgba(${n>>16&255},${n>>8&255},${n&255},${a})`};
+function txt(s,x,y,size,color,{w=400,align='left',base='alphabetic',mono=false}={}){ctx.font=`${w} ${size}px ${mono?MONO:FONT}`;ctx.fillStyle=color;ctx.textAlign=align;ctx.textBaseline=base;ctx.fillText(s,x,y);}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect?ctx.roundRect(x,y,w,h,r):ctx.rect(x,y,w,h);}
+function panel(x,y,w,h,title,sub){ rr(x,y,w,h,6); ctx.fillStyle=C.panel; ctx.fill(); ctx.strokeStyle=C.line; ctx.lineWidth=1; ctx.stroke();
+  if(title){ txt(title,x+10,y+15,9,C.fg,{w:700}); if(sub) txt(sub,x+w-10,y+15,7,C.dim,{align:'right'}); } }
+const pctStr=(bp,d=2)=>(bp>=0?'+':'')+(bp/100).toFixed(d)+'%';
+const fmtAmt=m=>m>=100? (m/100).toFixed(1)+'亿' : m+'百万';
+
+/* ---------- 数据整理 ---------- */
+const T=DATA.T, NT=T.length;
+// 腾讯分钟线标签为该分钟结束时刻（0931 = 09:30–09:31），所以某一时刻落在第一个“结束时刻 > 该时刻”的分钟柱
+const hhmmToIdx=h=>{ const s=String(h).padStart(6,'0').slice(0,4); for(let i=0;i<NT;i++) if(T[i]>s) return i; return NT-1; };
+const sectNames=DATA.sectors.map(s=>s.name);
+const sectColor=n=>{ const i=sectNames.indexOf(n); return i>=0? SECT_COL[i%SECT_COL.length] : '#7c8aa5'; };
+const limitOf=s=>{ if(/^(30|68)/.test(s.c)) return 2000; if(/^(92|8|4)/.test(s.c)) return 3000; if(/ST/.test(s.n)) return 500; return 1000; };
+const STOCKS=DATA.s.map(s=>{
+  const p=s.p, lim=limitOf(s);
+  let ev, evTime, fixed=false;
+  if(s.zt){ ev=hhmmToIdx(s.fbt); evTime=String(s.fbt).padStart(6,'0').replace(/(\d\d)(\d\d)(\d\d)/,'$1:$2:$3');
+    // 东财首封时间与分时不符（如地天板：首封时间点股价远离涨停）时，改用分时里首次触及涨停的分钟
+    const lv=Math.round(s.pct*100)-2, hit=p.findIndex(v=>v>=lv);
+    if(hit>ev && p[ev] < lv-800){ ev=hit; evTime=T[hit].replace(/(\d\d)(\d\d)/,'$1:$2')+':00'; fixed=true; } }
+  else { ev=p.findIndex(v=>v>=1000); if(ev<0) ev=NT-1; evTime=T[ev].replace(/(\d\d)(\d\d)/,'$1:$2'); }
+  const max=Math.max(...p), min=Math.min(...p);
+  const peak=p.indexOf(max), peakTime=T[peak].replace(/(\d\d)(\d\d)/,'$1:$2');
+  return {...s, lim, ev, max, min, evTime, peak, peakTime, fixed, col:sectColor(s.ind)};
+}).sort((a,b)=> a.zt&&b.zt ? a.fbt-b.fbt : (a.ev-b.ev) || (b.pct-a.pct));
+// 统一按事件分钟排序（涨停用首封秒级时间，非涨停用首次站上 +10% 的分钟）
+STOCKS.forEach(s=>s.key = s.zt && !s.fixed ? Number(String(s.fbt).padStart(6,'0').slice(0,4))*100+Number(String(s.fbt).padStart(6,'0').slice(4)) : Number(T[s.ev])*100+59);
+STOCKS.sort((a,b)=>a.key-b.key || b.pct-a.pct);
+const N=STOCKS.length;
+
+/* ---------- 时间轴 ---------- */
+const INTRO=2.5, SLOT=0.72, OUTRO=6;
+const LOOP = INTRO + N*SLOT + OUTRO;
+function state(t){
+  if(t<INTRO) return {phase:'intro', k:-1, f:t/INTRO, clock:0};
+  const u=(t-INTRO)/SLOT;
+  if(u<N){ const k=Math.floor(u), f=u-k; const e0=STOCKS[k].ev, e1= k+1<N? STOCKS[k+1].ev : NT-1; return {phase:'run', k, f, clock: e0 + (e1-e0)*easeIO(clamp((f-0.55)/0.45,0,1))}; }
+  const f=clamp((t-INTRO-N*SLOT)/OUTRO,0,1); return {phase:'outro', k:N-1, f, clock: STOCKS[N-1].ev + (NT-1-STOCKS[N-1].ev)*ease(clamp(f/0.4,0,1))};
+}
+
+/* ---------- 通用折线 ---------- */
+function series(p, upto, X, Y, color, lw=1.2, fill=false){
+  const n=Math.floor(upto), fr=upto-n; if(upto<=0) return null;
+  ctx.beginPath(); for(let i=0;i<=n && i<p.length;i++){ const x=X(i), y=Y(p[i]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); }
+  let ex=X(n), ey=Y(p[n]); if(n+1<p.length && fr>0){ ex=X(n)+(X(n+1)-X(n))*fr; ey=Y(p[n])+(Y(p[n+1])-Y(p[n]))*fr; ctx.lineTo(ex,ey); }
+  ctx.strokeStyle=color; ctx.lineWidth=lw; ctx.lineJoin='round'; ctx.stroke();
+  if(fill){ ctx.lineTo(ex,Y(0)); ctx.lineTo(X(0),Y(0)); ctx.closePath(); const g=ctx.createLinearGradient(0,Y(Math.max(...p)),0,Y(0)); g.addColorStop(0,hexA(color,0.28)); g.addColorStop(1,hexA(color,0.02)); ctx.fillStyle=g; ctx.fill(); }
+  return [ex,ey];
+}
+function timeAxis(x,w,y,labels=['09:30','10:30','11:30/13:00','14:00','15:00']){
+  [0,60,120,180,240].forEach((m,i)=>{ const xx=x+w*m/(NT-1); txt(labels[i],xx,y,6.2,C.dim,{align:i===0?'left':i===4?'right':'center',mono:true}); });
+}
+function gridLines(x,y,w,h,Y,lo,hi,step){
+  ctx.lineWidth=0.5;
+  for(let v=Math.ceil(lo/step)*step; v<=hi; v+=step){ const yy=Y(v); ctx.strokeStyle= v===0? 'rgba(200,215,235,0.35)' : C.grid; ctx.beginPath(); ctx.moveTo(x,yy); ctx.lineTo(x+w,yy); ctx.stroke();
+    txt((v>0?'+':'')+(v/100).toFixed(0)+'%',x-3,yy+2,5.8,v>0?hexA(C.up,0.8):v<0?hexA(C.down,0.8):C.dim,{align:'right',mono:true}); }
+  [60,120,180].forEach(m=>{ const xx=x+w*m/(NT-1); ctx.strokeStyle=C.grid; ctx.beginPath(); ctx.moveTo(xx,y); ctx.lineTo(xx,y+h); ctx.stroke(); });
+}
+
+/* ---------- 面板：指数 ---------- */
+function drawIndex(st){
+  const x=12,y=48,w=318,h=150; panel(x,y,w,h,'大盘指数 · 分时','涨跌幅');
+  const px=x+30, py=y+38, pw=w-40, ph=h-56;
+  const all=IDX_META.map(m=>DATA.idx[m[0]].p).flat(); const lo=Math.min(...all,-50)-20, hi=Math.max(...all,50)+20;
+  const X=i=>px+pw*i/(NT-1), Y=v=>py+ph-(v-lo)/(hi-lo)*ph;
+  gridLines(px,py,pw,ph,Y,lo,hi,100);
+  IDX_META.forEach(([code,name,col],j)=>{ const p=DATA.idx[code].p; const e=series(p,st.clock,X,Y,col,1.3);
+    const v=p[Math.round(st.clock)]; const lx=x+12+j*76;
+    ctx.fillStyle=col; ctx.fillRect(lx,y+26.5,8,2.4); txt(name,lx+11,y+30,6.6,C.fg); txt(pctStr(v),lx+72,y+30,6.6,v>=0?C.up:C.down,{align:'right',w:700,mono:true});
+    if(e){ ctx.fillStyle=col; ctx.beginPath(); ctx.arc(e[0],e[1],2,0,7); ctx.fill(); } });
+  timeAxis(px,pw,py+ph+8);
+}
+/* ---------- 面板：板块 ---------- */
+function drawSectors(st, cur){
+  const x=12,y=206,w=318,h=196; panel(x,y,w,h,'概念板块 · 同花顺当日强势概念','按当日涨幅排序 · 前 8');
+  const px=x+30, py=y+24, pw=w-40, ph=h-86;
+  const all=DATA.sectors.map(s=>s.p).flat(); const lo=Math.min(...all,-50)-20, hi=Math.max(...all,50)+30;
+  const X=i=>px+pw*i/(NT-1), Y=v=>py+ph-(v-lo)/(hi-lo)*ph;
+  gridLines(px,py,pw,ph,Y,lo,hi,100);
+  DATA.sectors.forEach((s,i)=>{ const hot = cur && cur.ind===s.name; ctx.globalAlpha = cur && !hot ? 0.45 : 1;
+    const e=series(s.p,st.clock,X,Y,SECT_COL[i],hot?2.2:1.1); ctx.globalAlpha=1;
+    if(e&&hot){ ctx.fillStyle=SECT_COL[i]; ctx.beginPath(); ctx.arc(e[0],e[1],3,0,7); ctx.fill(); } });
+  timeAxis(px,pw,py+ph+8);
+  // 图例 + 当前涨幅 + 已入选数
+  const hits={}; for(let k=0;k<=st.k;k++){ const s=STOCKS[k]; hits[s.ind]=(hits[s.ind]||0)+1; }
+  DATA.sectors.forEach((s,i)=>{ const col=i%2, row=Math.floor(i/2), lx=x+12+col*152, ly=y+h-46+row*11; const hot=cur&&cur.ind===s.name;
+    if(hot){ ctx.fillStyle=hexA(SECT_COL[i],0.16); ctx.fillRect(lx-4,ly-8,148,10.5); }
+    ctx.fillStyle=SECT_COL[i]; ctx.fillRect(lx,ly-5,7,5); const v=s.p[Math.round(st.clock)];
+    txt((s.rank?s.rank+'. ':'')+s.name,lx+11,ly,7,hot?C.white:C.fg,{w:hot?700:400}); txt(pctStr(v),lx+104,ly,6.6,v>=0?C.up:C.down,{align:'right',mono:true});
+    txt((hits[s.name]||0)+'/'+s.hits,lx+140,ly,6.4,C.dim,{align:'right',mono:true}); });
+}
+/* ---------- 面板：板块入选计数条 ---------- */
+function drawVolume(st){
+  const x=12,y=410,w=318,h=118; const V=DATA.extra&&DATA.extra.vol;
+  panel(x,y,w,h,'全市场量能 · 沪深京累计成交', V? '对比 '+V.ydate.slice(4,6)+'.'+V.ydate.slice(6)+' 同一时刻':'');
+  if(!V) return;
+  const px=x+34, py=y+40, pw=w-44, ph=h-62, n=NT-1;
+  const mx=Math.max(V.today[n],V.yday[n])*1.04, X=i=>px+pw*i/n, Y=v=>py+ph-v/mx*ph;
+  // 刻度
+  ctx.lineWidth=0.5; [0.25,0.5,0.75,1].forEach(f=>{ const v=mx*f, yy=Y(v); ctx.strokeStyle=C.grid; ctx.beginPath(); ctx.moveTo(px,yy); ctx.lineTo(px+pw,yy); ctx.stroke(); txt((v/10000).toFixed(1)+'万亿',px-3,yy+2,5.4,C.dim,{align:'right',mono:true}); });
+  // 每分钟成交柱（今日，画到时钟）
+  const per=V.today.map((v,i)=>i?v-V.today[i-1]:v), pmx=Math.max(...per.slice(1)), bh=ph*0.32;
+  for(let i=1;i<=Math.floor(st.clock);i++){ const hh=Math.min(1,per[i]/pmx)*bh; const yv=V.yday[i]-V.yday[i-1]; ctx.fillStyle= per[i]>=yv? hexA(C.up,0.45):hexA(C.down,0.45); ctx.fillRect(X(i)-0.4,py+ph-hh,0.9,hh); }
+  // 昨日全天虚线 + 今日实线
+  ctx.setLineDash([3,2]); series(V.yday,n,X,Y,'#8a98b0',1); ctx.setLineDash([]);
+  const e=series(V.today,st.clock,X,Y,C.gold,1.6);
+  if(e){ ctx.fillStyle=C.white; ctx.beginPath(); ctx.arc(e[0],e[1],2.4,0,7); ctx.fill(); }
+  timeAxis(px,pw,py+ph+8);
+  // 读数
+  const i=Math.max(0,Math.round(st.clock)), a=V.today[i], b=V.yday[i], r=b? (a/b-1)*100 : 0;
+  txt('今日',x+12,y+30,6.6,C.dim); txt(Math.round(a).toLocaleString()+'亿',x+34,y+30,7.6,C.gold,{w:700,mono:true});
+  txt('昨日同期',x+112,y+30,6.6,C.dim); txt(Math.round(b).toLocaleString()+'亿',x+146,y+30,7.6,'#b8c4d6',{w:700,mono:true});
+  const tag=(r>=0?'放量 +':'缩量 ')+r.toFixed(1)+'%'; ctx.font=`700 7.6px ${MONO}`; const tw=ctx.measureText(tag).width+10;
+  rr(x+w-12-tw,y+22,tw,12,3); ctx.fillStyle=r>=0?hexA(C.up,0.2):hexA(C.down,0.2); ctx.fill(); txt(tag,x+w-17,y+31,7.6,r>=0?C.up:C.down,{align:'right',w:700,mono:true});
+}
+/* ---------- 面板：焦点个股 ---------- */
+function drawFocus(st){
+  const x=340,y=48,w=310,h=282; panel(x,y,w,h,null);
+  if(st.k<0){ return null; }
+  const s=STOCKS[st.k], f=st.phase==='run'? st.f : 1;
+  const grow=ease(clamp(f/0.55,0,1));
+  // 抬头
+  ctx.fillStyle=s.col; ctx.fillRect(x,y,4,h);
+  txt(s.n,x+14,y+26,17,C.white,{w:700}); ctx.font=`700 17px ${FONT}`; const nw=ctx.measureText(s.n).width;
+  txt(s.c,x+20+nw,y+26,8,C.dim,{mono:true});
+  rr(x+14,y+33,ctx.measureText?0:0,0,0);
+  const tag = s.zt ? (s.lbc>=2? `${s.lbc}连板`: '首板') + (s.tj&&s.tj!==`${s.lbc}天${s.lbc}板`? ' · '+s.tj:'') : '涨幅>10% 未封板';
+  ctx.font=`700 7.4px ${FONT}`; const tw=ctx.measureText(tag).width+12; rr(x+14,y+33,tw,13,3); ctx.fillStyle=s.zt?hexA(C.up,0.18):hexA(C.gold,0.16); ctx.fill();
+  txt(tag,x+20,y+42.5,7.4,s.zt?C.up:C.gold,{w:700});
+  ctx.font=`7.4px ${FONT}`; const iw=ctx.measureText(s.ind).width+12; rr(x+20+tw,y+33,iw,13,3); ctx.fillStyle=hexA(s.col,0.18); ctx.fill(); txt(s.ind,x+26+tw,y+42.5,7.4,s.col);
+  // 当前涨幅大字
+  const iNow = s.peak*grow, vNow = s.p[Math.min(NT-1,Math.round(iNow))];
+  txt(pctStr(f<0.55? vNow : s.p[s.peak]),x+w-14,y+28,20,(f<0.55?vNow:s.p[s.peak])>=0?C.up:C.down,{align:'right',w:700,mono:true});
+  txt('最高点 '+s.peakTime,x+w-14,y+42,8,C.fg,{align:'right',mono:true});
+  // 图
+  const px=x+34, py=y+58, pw=w-46, ph=h-110;
+  const lo=Math.min(-300,s.min)-100, hi=Math.max(s.lim,s.max)+150;
+  const X=i=>px+pw*i/(NT-1), Y=v=>py+ph-(v-lo)/(hi-lo)*ph;
+  gridLines(px,py,pw,ph,Y,lo,hi, hi-lo>2500?500:200);
+  // 涨停价线 / 10% 线
+  ctx.setLineDash([3,3]); ctx.strokeStyle=hexA(C.up,0.7); ctx.lineWidth=0.8; ctx.beginPath(); ctx.moveTo(px,Y(s.lim)); ctx.lineTo(px+pw,Y(s.lim)); ctx.stroke();
+  if(s.lim!==1000){ ctx.strokeStyle=hexA(C.gold,0.5); ctx.beginPath(); ctx.moveTo(px,Y(1000)); ctx.lineTo(px+pw,Y(1000)); ctx.stroke(); txt('+10%',px+pw-2,Y(1000)-2,5.8,C.gold,{align:'right',mono:true}); }
+  ctx.setLineDash([]); txt('涨停 '+pctStr(s.lim,0),px+pw-2,Y(s.lim)-2.5,5.8,C.up,{align:'right'});
+  // 亮线与淡线均截止分钟分时首次最高点
+  ctx.globalAlpha=0.22*grow; series(s.p,s.peak,X,Y,'#9fb2cc',0.9); ctx.globalAlpha=1;
+  const e=series(s.p, Math.max(0.01,iNow), X, Y, C.up, 1.8, true);
+  if(e){ ctx.save(); ctx.shadowColor=C.up; ctx.shadowBlur=10; ctx.fillStyle=C.white; ctx.beginPath(); ctx.arc(e[0],e[1],3,0,7); ctx.fill(); ctx.restore(); }
+  if(f>=0.55){ const ex=X(s.peak), ey=Y(s.p[s.peak]); const a=clamp((f-0.55)/0.2,0,1); ctx.globalAlpha=a; rr(ex-26,ey-20,52,13,3); ctx.fillStyle=C.up; ctx.fill(); txt('日内最高',ex,ey-11,7.4,C.white,{align:'center',w:700}); ctx.globalAlpha=1; }
+  timeAxis(px,pw,py+ph+8);
+  // 底部数据
+  const stats=[['收盘',pctStr(s.pct*100)],['成交',fmtAmt(s.amt)],['最高时间',s.peakTime],[s.zt?'炸板':'最高',s.zt?(s.zbc+'次'):pctStr(s.max)]];
+  stats.forEach(([l,v],i)=>{ const sx=x+14+i*74; txt(l,sx,y+h-20,6.8,C.dim); txt(v,sx,y+h-8,9,C.fg,{w:700,mono:true}); });
+  return s;
+}
+/* ---------- 面板：封板队列 ---------- */
+function drawQueue(st){
+  const x=340,y=338,w=310,h=190; panel(x,y,w,h,'封板顺序','时间 · 个股 · 概念 · 收盘');
+  const rows=11; const k=st.k; if(k<0) return;
+  for(let i=0;i<rows;i++){ const idx=k-i; if(idx<0) break; const s=STOCKS[idx]; const yy=y+32+i*14.2;
+    const a = i===0 ? clamp(st.phase==='run'? st.f/0.25:1,0,1) : 1;
+    ctx.globalAlpha = a*(1 - i*0.055);
+    if(i===0){ ctx.fillStyle=hexA(s.col,0.16); ctx.fillRect(x+6,yy-9.5,w-12,13.5); }
+    txt(String(idx+1).padStart(3,' '),x+12,yy,7,C.dim,{mono:true});
+    txt(s.evTime.slice(0,5),x+34,yy,7.4,C.fg,{mono:true});
+    txt(s.n,x+68,yy,8,i===0?C.white:C.fg,{w:i===0?700:400});
+    ctx.fillStyle=s.col; ctx.fillRect(x+136,yy-6,3,7); txt(s.ind,x+142,yy,7,C.dim);
+    txt(s.zt?(s.lbc>=2?s.lbc+'板':'首板'):'>10%',x+228,yy,7,s.zt?(s.lbc>=2?C.gold:C.up):C.accent,{w:700});
+    txt(pctStr(s.pct*100),x+w-12,yy,7.4,C.up,{align:'right',w:700,mono:true});
+    ctx.globalAlpha=1; }
+}
+/* ---------- 面板：全部入选个股网格 ---------- */
+const COLS=7, TW=40, TH=24.6;
+function drawGrid(st){
+  const x=660,y=48,w=288,h=480; panel(x,y,w,h,'入选个股墙',`${Math.max(0,st.k+1)} / ${N}`);
+  const rowsMax=Math.floor((h-28)/TH), cap=COLS*rowsMax; const shown=st.k+1; const off=Math.max(0,shown-cap); const startRow=Math.ceil(off/COLS);
+  for(let idx=startRow*COLS; idx<shown; idx++){ const s=STOCKS[idx]; const j=idx-startRow*COLS, cx=x+8+(j%COLS)*TW, cy=y+24+Math.floor(j/COLS)*TH;
+    const cur=idx===st.k; const pop = cur&&st.phase==='run'? ease(clamp(st.f/0.3,0,1)) : 1;
+    ctx.save(); ctx.translate(cx+TW/2-1,cy+TH/2-1); ctx.scale(0.6+0.4*pop,0.6+0.4*pop); ctx.globalAlpha=pop; ctx.translate(-(cx+TW/2-1),-(cy+TH/2-1));
+    rr(cx,cy,TW-3,TH-3,2.5); ctx.fillStyle=cur?hexA(s.col,0.35):hexA(s.col,0.13); ctx.fill(); if(cur){ ctx.strokeStyle=s.col; ctx.lineWidth=1; ctx.stroke(); }
+    // 迷你分时
+    const lo=Math.min(-200,s.min), hi=Math.max(s.lim,s.max); ctx.beginPath();
+    for(let i=0;i<=s.peak;i++){ const xx=cx+2+(TW-7)*i/(NT-1), yy=cy+TH-6-(s.p[i]-lo)/(hi-lo)*(TH-14); i?ctx.lineTo(xx,yy):ctx.moveTo(xx,yy); }
+    ctx.strokeStyle=hexA(C.up,0.75); ctx.lineWidth=0.6; ctx.stroke();
+    txt(s.n.replace(/-[UW]$/,'').slice(0,4),cx+(TW-3)/2,cy+8,5.6,C.white,{align:'center',w:700});
+    ctx.restore(); }
+}
+/* ---------- 顶栏 ---------- */
+function drawTop(st){
+  const d=DATA.date; txt(`${d.slice(4,6)}.${d.slice(6)} 涨停 / 涨幅>10% 个股 · 按封板顺序回放`,14,28,13.5,C.white,{w:700});
+  const nzt=STOCKS.filter(s=>s.zt).length;
+  txt(`涨停 ${nzt} · 涨幅>10%未封板 ${N-nzt} · 共 ${N} 只`,14,40,7.4,C.dim);
+  const ti=Math.round(st.clock); const clk = st.phase==='intro' ? '09:25' : T[ti].replace(/(\d\d)(\d\d)/,'$1:$2');
+  rr(800,10,148,30,5); ctx.fillStyle='#0f1a2e'; ctx.fill(); ctx.strokeStyle=C.line; ctx.stroke();
+  txt(clk,816,32,19,C.gold,{w:700,mono:true}); txt('已入选',892,22,6.6,C.dim); txt(String(Math.max(0,st.k+1)),892,35,11,C.white,{w:700,mono:true});
+  // 实时涨停 / 跌停（每分钟处于涨停价 / 跌停价的个股数，全市场）
+  const E=DATA.extra; if(E){ const ii=st.phase==='intro'?0:Math.round(st.clock);
+    [['实时涨停',E.ztc,C.up,'封住'],['实时跌停',E.dtc,C.down,'封住']].forEach(([lab,arr,col],j)=>{ const bx=352+j*112, by=10;
+      rr(bx,by,106,30,5); ctx.fillStyle=hexA(col,0.10); ctx.fill(); ctx.strokeStyle=hexA(col,0.5); ctx.lineWidth=0.8; ctx.stroke();
+      txt(lab,bx+8,by+12,6.4,C.dim); txt(String(arr[ii]),bx+8,by+26,13,col,{w:700,mono:true});
+      const sx=bx+46, sw=54, sy=by+15, sh=11, m=Math.max(1,...arr); ctx.beginPath();
+      for(let k=0;k<=ii;k++){ const xx=sx+sw*k/(NT-1), yy=sy+sh-arr[k]/m*sh; k?ctx.lineTo(xx,yy):ctx.moveTo(xx,yy); }
+      ctx.strokeStyle=col; ctx.lineWidth=0.9; ctx.stroke(); ctx.strokeStyle=hexA(col,0.18); ctx.strokeRect(sx,sy,sw,sh);
+      txt('峰值 '+Math.max(...arr.slice(0,ii+1)),bx+100,by+11,5.6,C.dim,{align:'right',mono:true}); }); }
+  // 进度条
+  const prog = st.phase==='intro'?0: st.phase==='run'? (st.k+st.f)/N : 1;
+  ctx.fillStyle=C.line; ctx.fillRect(590,30,196,3); ctx.fillStyle=C.accent; ctx.fillRect(590,30,196*prog,3);
+  txt('09:30',590,24,6,C.dim,{mono:true}); txt('15:00',786,24,6,C.dim,{align:'right',mono:true});
+}
+function drawFooter(){ txt('数据：东方财富涨停池 / 新浪涨幅榜 / 腾讯分时 / 同花顺强势概念与概念指数分时（个股归属其所属强势概念中当日涨幅最高者）/ 量能=沪深京全市场 · 个股截止分钟线首次最高点 · 非投资建议',14,536,6.4,C.dim2); }
+function drawOutro(st){
+  if(st.phase!=='outro') return; const a=clamp((st.f-0.35)/0.15,0,1); if(a<=0) return;
+  ctx.globalAlpha=a; rr(340,48,310,480,6); ctx.fillStyle='#0a1120'; ctx.fill(); ctx.strokeStyle=C.line; ctx.stroke(); ctx.globalAlpha=a;
+  txt('全天回放完成',495,110,16,C.white,{w:700,align:'center'});
+  const nzt=STOCKS.filter(s=>s.zt).length, n20=STOCKS.filter(s=>s.zt&&s.lim===2000).length, nlb=STOCKS.filter(s=>s.zt&&s.lbc>=2).length, maxlb=Math.max(...STOCKS.map(s=>s.zt?s.lbc:0));
+  const early=STOCKS.filter(s=>s.ev<=30).length, after=STOCKS.filter(s=>s.ev>=121).length;
+  const EX=DATA.extra, rows=[['涨停（东财涨停池）',nzt],['其中 20cm/30cm',n20 + STOCKS.filter(s=>s.zt&&s.lim===3000).length],['连板 / 最高',nlb+' / '+maxlb+'板'],['涨幅>10% 未封板',N-nzt],['10:00 前 / 午后入选',early+' / '+after]];
+  if(EX){ rows.push(['收盘涨停 / 跌停（全市场）',EX.ztc[NT-1]+' / '+EX.dtc[NT-1]]); rows.push(['盘中跌停峰值',Math.max(...EX.dtc)+' 只 @ '+T[EX.dtc.indexOf(Math.max(...EX.dtc))].replace(/(\d\d)(\d\d)/,'$1:$2')]); const v=EX.vol; rows.push(['全市场成交',(v.today[NT-1]/10000).toFixed(2)+'万亿 '+(v.today[NT-1]>=v.yday[NT-1]?'放量 +':'缩量 ')+((v.today[NT-1]/v.yday[NT-1]-1)*100).toFixed(1)+'%']); }
+  rows.forEach(([l,v],i)=>{
+    const yy=146+i*27; txt(l,370,yy,10,C.dim); txt(String(v),620,yy,11,C.white,{align:'right',w:700,mono:true}); ctx.fillStyle=C.line; ctx.fillRect(370,yy+8,250,0.6); });
+  const top=Object.entries(STOCKS.reduce((m,s)=>(m[s.ind]=(m[s.ind]||0)+1,m),{})).sort((a,b)=>b[1]-a[1]).slice(0,3).map(x=>x[0]+' '+x[1]).join(' · ');
+  txt('最强方向：'+top,495,380,9,C.gold,{align:'center',w:700});
+  ctx.globalAlpha=1;
+}
+function drawIntro(st){
+  if(st.phase!=='intro') return; const a=1-clamp((st.f-0.7)/0.3,0,1);
+  ctx.globalAlpha=a; txt('09:25 集合竞价 · 准备回放',495,190,13,C.fg,{align:'center',w:700});
+  txt(`将按封板时间依次回放 ${N} 只个股`,495,212,9,C.dim,{align:'center'}); ctx.globalAlpha=1;
+}
+
+function renderAt(t){
+  t=clamp(t,0,LOOP-1e-6); ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  const st=state(t);
+  drawTop(st); drawIndex(st); const cur=drawFocus(st); drawSectors(st,cur); drawVolume(st); drawQueue(st); drawGrid(st);
+  drawIntro(st); drawOutro(st); drawFooter();
+}
+window.renderAt=renderAt; window.LOOP=LOOP; window.FPS=FPS; window.VIEW={w:W,h:H};
+(document.fonts?document.fonts.ready:Promise.resolve()).then(()=>{ window.__ready=true;
+  if(CAPTURE){ renderAt(Number(Q.get('t'))||0); return; }
+  const t0=performance.now(); const loop=now=>{ renderAt(((now-t0)/1000)%LOOP); requestAnimationFrame(loop); }; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
